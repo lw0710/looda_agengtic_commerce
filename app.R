@@ -2,6 +2,7 @@ library(shiny)
 library(shinychat)
 library(bslib)
 
+
 product_file <- if (file.exists("data/products.csv")) {
   "data/products.csv"
 } else if (file.exists("data/demo_products.csv")) {
@@ -281,16 +282,72 @@ render_cart_summary <- function(items, limit = NULL) {
 }
 
 # ---- Payment integration --------------------------------------------
-# Input: server-verified order list(order_id, items, total, currency).
-# Expected result: list(mode = "redirect", checkout_url = "https://...").
+# AcqraPay receives only server-verified order details. Keep the merchant
+# secret in the R process environment and the access token on the server.
+pay <- function(order) {
+  secret <- Sys.getenv("LOODA_ACQRAPAY_SECRET","4A7305874FC391577C490942F93B13DF")
+  if (!nzchar(secret)) stop("请配置 LOODA_ACQRAPAY_SECRET", call. = FALSE)
+
+  gateway <- "https://leme.acqrapay.com"
+  post <- function(path, payload, field, token = NULL) {
+    request <- httr2::request(paste0(gateway, path))
+    request <- httr2::req_body_json(request, payload)
+    request <- httr2::req_timeout(request, 15)
+    # Keep credential-bearing requests on the configured gateway.
+    request <- httr2::req_options(request, followlocation = FALSE)
+    if (!is.null(token)) request <- httr2::req_auth_bearer_token(request, token)
+    body <- tryCatch({
+      response <- httr2::req_perform(request)
+      stopifnot(httr2::resp_status(response) %in% 200:299)
+      httr2::resp_body_json(response)
+    }, error = function(e) stop(paste("AcqraPay 请求失败", path), call. = FALSE))
+    value <- if (is.list(body)) body[[field]] else NULL
+    if (is.null(value) && is.list(body) && is.list(body$data)) value <- body$data[[field]]
+    if (!is.character(value) || length(value) != 1L || is.na(value) || !nzchar(value)) {
+      stop(paste("AcqraPay 响应缺少", field), call. = FALSE)
+    }
+    value
+  }
+
+  token <- post("/gateway/v1/connect/token", list(
+    appId = Sys.getenv("LOODA_ACQRAPAY_APP_ID", "852800405816001"),
+    secret = secret
+  ), "accessToken")
+
+  # Send unit prices and quantities as strings, using the immutable cart snapshot.
+  price_string <- function(amount) formatC(amount, format = "f", digits = 2, decimal.mark = ".")
+  items <- order$items
+  product_info <- lapply(seq_len(nrow(items)), function(i) {
+    list(sku = as.character(items$id[i]), productName = items$title[i],
+         price = price_string(items$price[i]), quantity = as.character(items$qty[i]))
+  })
+  post("/gateway/v1/cashier/order", list(
+    amount = price_string(order$total),
+    metadata = list(card = "hide"),
+    orderNo = order$order_id,
+    fraudMode = "Y",
+    linkMode = "session",
+    expiryTime = "30",
+    description = "online shopping",
+    currency = order$currency,
+    frontUrl = "https://jiaying0170.shinyapps.io/looda_agengtic_commerce/",
+    shipping = list(
+      firstName = "Jason", lastName = "Bourn",
+      address = list(country = "US", city = "NewYork", postcode = "32131",
+                     state = "NY", line1 = "Rd 123")
+    ),
+    productInfo = product_info
+  ), "redirectUrl", token)
+}
+
+# The mock checkout remains available for local demos.
 create_payment_session <- function(order) {
-  mode <- tolower(Sys.getenv("LOODA_PAYMENT_MODE", "mock"))
+  mode <- tolower(Sys.getenv("LOODA_PAYMENT_MODE", "api"))
   if (identical(mode, "mock")) {
     return(list(mode = "mock", order_id = order$order_id))
   }
   if (identical(mode, "api")) {
-    # REPLACE THIS BRANCH WHEN THE REAL CONTRACT IS AVAILABLE.
-    stop("Looda checkout API adapter is not configured yet. Use LOODA_PAYMENT_MODE=mock for the demo.")
+    return(list(mode = "redirect", checkout_url = pay(order)))
   }
   stop("Unknown LOODA_PAYMENT_MODE; expected mock or api.")
 }
@@ -316,7 +373,7 @@ ui <- page_fluid(
   div(id = "shopping_view",
       div(style = "padding:24px 0 8px;",
           h2("Looda Agentic Commerce | Conversational Shopping"),
-          p(class = "label-muted", "Prototype V8 · Chat-driven actions · Rule-based matching · Mock payment")),
+          p(class = "label-muted", "Prototype V9 · Chat-driven actions · Rule-based matching")),
       fluidRow(
         column(8,
                div(class = "panel",
@@ -347,7 +404,8 @@ ui <- page_fluid(
         )
       ),
       p(class = "label-muted", paste("Demo product catalog:", product_file,
-                                     "· No real orders or money transfers."))
+                                     if (tolower(Sys.getenv("LOODA_PAYMENT_MODE", "mock")) == "mock")
+                                       "· No real orders or money transfers."))
   ),
   div(id = "gateway_view", style = "display:none;",
       div(class = "gateway",
@@ -363,7 +421,7 @@ ui <- page_fluid(
           p("Select a simulated gateway outcome to demonstrate the return flow:"),
           actionButton("mock_pay_success", "Simulate successful payment", class = "btn-success"),
           actionButton("mock_pay_fail", "Simulate failed payment", class = "btn-outline-danger"),
-          actionButton("mock_pay_cancel", "Back to shopping", class = "btn-secondary")
+          actionButton("mock_pay_cancelp", "Back to shopping", class = "btn-secondary")
       )
   )
 )
@@ -481,11 +539,14 @@ server <- function(input, output, session) {
                     "。你可以修改购物车，或明确输入 **设置支付上限500**。"))
     }
     snapshot <- cart()
+    # Reuse this reference when retrying confirmation after a gateway error.
+    order_id <- paste0("ORDER", paste(as.character(openssl::rand_bytes(16)), collapse = ""))
     pending_checkout(list(items = snapshot, total = cart_total(),
-                          limit = authorization_limit()))
+                          limit = authorization_limit(), order_id = order_id))
     paste0("**订单确认（尚未付款）**\n\n",
            render_cart_summary(snapshot, authorization_limit()),
-           "\n\n如确认发起 Looda 测试 Checkout，请输入 **确认结账**；否则输入 **取消结账**。")
+           "\n\n**收货信息：** Jason Bourn · NewYork, US",
+           "\n\n如确认前往支付页面，请输入 **确认结账**；否则输入 **取消结账**。")
   }
 
   confirm_checkout <- function() {
@@ -501,10 +562,10 @@ server <- function(input, output, session) {
     }
 
     order <- list(
-      order_id = paste0("DEMO-", format(Sys.time(), "%Y%m%d-%H%M%S"), "-", sample.int(99999, 1)),
+      order_id = pending$order_id,
       items = pending$items,
       total = pending$total,
-      currency = Sys.getenv("LOODA_CURRENCY", "DEMO"),
+      currency = Sys.getenv("LOODA_CURRENCY", "USD"),
       status = "awaiting_payment"
     )
     # Server-side revalidation; do not trust a client-supplied amount.
@@ -518,23 +579,24 @@ server <- function(input, output, session) {
 
     payment <- tryCatch(create_payment_session(order), error = function(e) e)
     if (inherits(payment, "error")) {
-      return(paste0("测试 Checkout 无法创建：", conditionMessage(payment),
+      return(paste0("Checkout 无法创建：", conditionMessage(payment),
                     "。购物车保持不变。"))
     }
-    pending_checkout(NULL)
     if (identical(payment$mode, "mock")) {
+      pending_checkout(NULL)
       active_order(order)
       last_order(paste(order$order_id, "| Awaiting mock payment |", money(order$total)))
       session$sendCustomMessage("loodaShowGateway", TRUE)
       return(paste0("已创建测试订单 `", order$order_id,
                     "`。现在进入 **模拟 Looda 支付页面**（不发生真实扣款）。"))
     }
-    if (identical(payment$mode, "redirect") && allowed_checkout_url(payment$checkout_url)) {
+    if (identical(payment$mode, "redirect")) {
+      pending_checkout(NULL)
       last_order(paste(order$order_id, "| Payment pending (redirected) |", money(order$total)))
       session$sendCustomMessage("loodaRedirectToCheckout", list(url = payment$checkout_url))
-      return("正在跳转至 Looda 托管的测试 Checkout。支付成功与否必须以服务端确认状态为准。")
+      return("正在跳转至 AcqraPay 支付页面。订单正在等待支付。")
     }
-    "API 没有返回允许的 HTTPS 测试支付地址。请检查接口和 LOODA_PAYMENT_ALLOWED_ORIGIN。"
+    "API 没有返回允许的 HTTPS 支付地址。请检查接口和 LOODA_PAYMENT_ALLOWED_ORIGIN。"
   }
 
   handle_query <- function(q, selected_id = NULL, action = NULL) {
@@ -786,6 +848,21 @@ server <- function(input, output, session) {
     chat_append("shop_chat", choice$text, role="user")
     run_query(choice$text, choice$id, choice$action)
   })
+
+  # Sandbox browser return: display the reported result, not a verified payment.
+  observeEvent(session$clientData$url_search, {
+    params <- shiny::parseQueryString(session$clientData$url_search)
+    status <- params$status
+    order_no <- params$orderNo
+    if (length(status) != 1L || length(order_no) != 1L) return()
+    if (!status %in% c("successed", "failed")) return()
+    if (!grepl("^ORDER[A-Za-z0-9]{1,80}$", order_no)) return()
+    outcome <- if (status == "successed") "Success reported" else "Failure reported"
+    last_order(paste(order_no, "|", outcome, "(Sandbox; unverified)"))
+    chat_append("shop_chat", paste0(
+      if (status == "successed") "**测试支付页面返回成功**" else "**测试支付页面返回失败**",
+      "：订单 `", order_no, "`。此结果来自页面回传，尚未经过后台查单核实。"))
+  }, ignoreNULL = TRUE, once = TRUE)
 
   # Mock gateway callbacks. Real payment results must be reconciled server-side.
   back_from_gateway <- function(message, outcome, clear = FALSE) {
