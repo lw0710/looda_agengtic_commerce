@@ -6,7 +6,7 @@ server: shinyapps.io
 hostUrl: https://api.shinyapps.io/v1
 appId: 18607312
 appGuid:
-bundleId: 12917779
+bundleId: 12927074
 url: https://jiaying0170.shinyapps.io/looda_agengtic_commerce/
 version: 1
 asMultiple: FALSE
